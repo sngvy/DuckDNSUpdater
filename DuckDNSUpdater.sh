@@ -21,6 +21,62 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cat > "$work/core.sh" <<'DUCKDNS_CORE'
 #!/bin/bash
+# Тихий запуск неинтерактивной операции. INSTALL_VERBOSE=1 — полный вывод.
+# Рабочая команда остаётся на переднем плане; отдельный процесс только рисует спиннер.
+run_with_progress() (
+    trap - EXIT ERR
+    progress_label=$1; shift
+    progress_start=$SECONDS
+    progress_log=''
+    progress_pid=''
+    progress_finish() {
+        progress_rc=$?
+        trap - EXIT INT TERM HUP
+        if [[ -n $progress_pid ]]; then
+            kill "$progress_pid" 2>/dev/null || :
+            wait "$progress_pid" 2>/dev/null || :
+            printf '\r\033[K'
+        fi
+        if ((progress_rc == 0)); then
+            printf '[OK] %s (%s с)\n' "$progress_label" "$((SECONDS-progress_start))"
+        else
+            printf '[ERROR] %s (код %s)\n' "$progress_label" "$progress_rc" >&2
+            [[ -z $progress_log ]] || cat -- "$progress_log" >&2 || :
+        fi
+        [[ -z $progress_log ]] || rm -f -- "$progress_log" || :
+        exit "$progress_rc"
+    }
+    trap progress_finish EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if [[ ${INSTALL_VERBOSE:-0} == 1 || ${SNOWY_INSTALL_VERBOSE:-0} == 1 ]] || ! progress_log=$(mktemp "${TMPDIR:-/tmp}/installer-progress.XXXXXXXX"); then
+        printf '[INFO] %s...\n' "$progress_label"
+        "$@" || exit "$?"
+        exit 0
+    fi
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
+        progress_parent=$BASHPID
+        (
+            trap - EXIT ERR
+            trap 'exit 0' INT TERM HUP
+            frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+            i=0
+            while kill -0 "$progress_parent" 2>/dev/null; do
+                elapsed=$((SECONDS-progress_start))
+                printf '\r\033[K\033[0;36m%s\033[0m %s [%02d:%02d]' "${frames[i]}" "$progress_label" "$((elapsed/60))" "$((elapsed%60))"
+                i=$(((i+1)%${#frames[@]}))
+                sleep 0.12
+            done
+        ) &
+        progress_pid=$!
+    else
+        printf '[INFO] %s...\n' "$progress_label"
+    fi
+    "$@" > "$progress_log" 2>&1 || exit "$?"
+    exit 0
+)
+
 # Managed by DuckDNS Updater v2
 # Обновление A/AAAA через официальный API DuckDNS.
 set -Eeuo pipefail
@@ -79,11 +135,11 @@ detect_ipv6(){ local route dev='' src='' i a prefix line; local -a words candida
 }
 # Токен передаётся по stdin curl, не через argv, переменные окружения или журнал.
 # Не читаем пользовательский curlrc, не используем прокси и не следуем редиректам.
-api_update(){ local domain=$1 token=$2 address=$3 result; local -a family=()
-    [[ -n $address ]] || family=(--ipv4)
+api_update(){ local domain=$1 token=$2 address=$3 result parameter=ip; local -a family=()
+    if [[ -z $address ]]; then family=(--ipv4); else parameter=ipv6; fi
     valid_domain "$domain" && valid_token "$token" || return 1
     [[ -z $address || $address =~ ^[0-9a-fA-F:]+$ ]] || return 1
-    if ! result=$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip=%s"\n' "$domain" "$token" "$address" | curl -q --config - --silent --fail --proto '=https' --noproxy '*' "${family[@]}" --connect-timeout 8 --max-time 20 --max-filesize 1024 2>/dev/null); then
+    if ! result=$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&%s=%s"\n' "$domain" "$token" "$parameter" "$address" | curl -q --config - --silent --fail --proto '=https' --noproxy '*' "${family[@]}" --connect-timeout 8 --max-time 20 --max-filesize 1024 2>/dev/null); then
         API_ERROR='ошибка HTTPS/сети'; return 1
     fi
     case $result in OK|$'OK\r') API_ERROR=''; return 0;; KO|$'KO\r') API_ERROR='DuckDNS ответил KO';; *) API_ERROR='неожиданный ответ DuckDNS';; esac
@@ -174,14 +230,14 @@ install_main(){ local d input t m def=ipv4 old_token='' f old_file='' existing='
         info 'Установка cron...'
         local unit
         if command -v apt-get >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cron || die 'Не удалось установить cron.'
+            DEBIAN_FRONTEND=noninteractive run_with_progress 'Обновление индексов APT' apt-get update -qq && DEBIAN_FRONTEND=noninteractive run_with_progress 'Установка cron' apt-get install -y --no-install-recommends cron || die 'Не удалось установить cron.'
             unit=cron.service
         elif command -v dnf >/dev/null; then
-            dnf -y install cronie || die 'Не удалось установить cronie.'
+            run_with_progress 'Установка cron' dnf -y install cronie || die 'Не удалось установить cronie.'
             unit=crond.service
         else die 'Установите cron штатным способом.'; fi
         if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then
-            systemctl enable --now "$unit" || die 'Не удалось включить cron.'
+            run_with_progress 'Запуск cron' systemctl enable --now "$unit" || die 'Не удалось включить cron.'
             systemctl is-enabled --quiet "$unit" || die 'Автозапуск cron не подтверждён.'
         fi
     fi
@@ -213,8 +269,8 @@ install_main(){ local d input t m def=ipv4 old_token='' f old_file='' existing='
     if [[ $m != ipv4 ]] && ! command -v ip >/dev/null; then
         [[ $EUID == 0 ]] || die 'Для IPv6 требуется пакет iproute2.'
         if command -v apt-get >/dev/null; then
-            DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iproute2 || die 'Не удалось установить iproute2.'
-        elif command -v dnf >/dev/null; then dnf -y install iproute || die 'Не удалось установить iproute.'
+            DEBIAN_FRONTEND=noninteractive run_with_progress 'Обновление индексов APT' apt-get update -qq && DEBIAN_FRONTEND=noninteractive run_with_progress 'Установка iproute2' apt-get install -y --no-install-recommends iproute2 || die 'Не удалось установить iproute2.'
+        elif command -v dnf >/dev/null; then run_with_progress 'Установка iproute' dnf -y install iproute || die 'Не удалось установить iproute.'
         else die 'Для IPv6 требуется команда ip.'; fi
         command -v ip >/dev/null || die 'Не найдена команда ip.'
     fi
@@ -232,14 +288,14 @@ install_main(){ local d input t m def=ipv4 old_token='' f old_file='' existing='
     IP6=''; if [[ $m != ipv4 ]]; then IP6=$(detect_ipv6) || die 'Нет однозначного стабильного глобального IPv6. Настройки не изменены.'; fi
     RESULTS="$WORK/results"; : > "$RESULTS"
     info "Проверка обновления $d.duckdns.org..."
-    if ! update_domain "$d" "$t" "$m"; then cat "$RESULTS" >&2; die 'DuckDNS не подтвердил обновление; прежние локальные настройки сохранены. Уже успешно обновлённые DNS-записи не откатываются.'; fi
+    if ! run_with_progress "Проверка DNS $d.duckdns.org" update_domain "$d" "$t" "$m"; then cat "$RESULTS" >&2; die 'DuckDNS не подтвердил обновление; прежние локальные настройки сохранены. Уже успешно обновлённые DNS-записи не откатываются.'; fi
     unset t
     # Устанавливаем только проверенные настройки. Остальные домены не изменяются.
     TRANSACTION=1
     if [[ -n $old_file ]]; then put "$WORK/legacy.conf" "$old_file" 600 || die 'Ошибка миграции старого домена.'; fi
     put "$WORK/new.conf" "$f" 600 && put "$SELF" "$S" 700 && put "$RESULTS" "$LOG" 600 || die 'Ошибка записи файлов.'
     cron_read "$WORK/cron.check" && cmp -s "$WORK/cron.old" "$WORK/cron.check" || die 'Crontab изменился параллельно.'
-    CRON_CHANGED=1; crontab "$WORK/cron.new" || die 'Не удалось записать crontab.'
+    CRON_CHANGED=1; run_with_progress 'Установка расписания' crontab "$WORK/cron.new" || die 'Не удалось записать crontab.'
     cron_read "$WORK/cron.check" && cmp -s "$WORK/cron.new" "$WORK/cron.check" || die 'Проверка crontab не пройдена.'
     TRANSACTION=0; cat "$RESULTS"; ok 'DuckDNS настроен. Обновление каждые 5 минут.'
     rm -rf --one-file-system -- "$BACKUP" || die 'Не удалось удалить временную копию.'; info "Обновлятор: $S"; info "Журнал: $LOG"
